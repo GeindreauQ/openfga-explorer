@@ -11,3 +11,4 @@ node_modules/
 /tmp/
 config.yaml
 
+tests/.e2e.log

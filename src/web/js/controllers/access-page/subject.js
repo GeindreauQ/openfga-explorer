@@ -7,7 +7,7 @@ import { escapeHtml } from '../../lib/dom.js';
 import { auditListObjects } from '../../lib/api.js';
 import {
   objectTypes, accessRelations, assignableRelations, impliedRelations, groupTypeFor, groupTuples,
-  knownObjects, splitObject,
+  knownObjects, observedGroups, splitObject,
 } from '../../lib/access.js';
 import {
   context, clusterLinks, options, field, ref, relationChip, renderPaths, explain,
@@ -25,7 +25,7 @@ export function renderSubjectForm(form, prefill = {}) {
     ${field('Sujet', `<select name="kind">${options(kinds, prefill.kind || 'user')}</select>`)}
     ${field('Identifiant', `<input name="id" list="access-subject-ids" placeholder="alice" value="${escapeHtml(prefill.id || '')}" required spellcheck="false" /><datalist id="access-subject-ids"></datalist>`)}
     ${group ? field('Groupes', `<input name="groups" placeholder="billing-team, authentik Admins" value="${escapeHtml(prefill.groups || '')}" spellcheck="false" />`,
-      'Appartenances envoyées à la requête, comme le claim groups du jeton.') : ''}
+      'Appartenances envoyées à la requête, comme le claim groups du jeton. Préremplies avec les groupes observés par le webhook.') : ''}
     <button type="submit" class="btn primary"><i class="ti ti-search" aria-hidden="true"></i> Afficher</button>`;
   const groupsField = form.elements.groups?.closest('.access-field');
   const fillIds = () => {
@@ -36,6 +36,17 @@ export function renderSubjectForm(form, prefill = {}) {
   };
   form.elements.kind.addEventListener('change', fillIds);
   fillIds();
+  // Groupes observés (seen_member) : remplis tant que l'utilisateur n'a pas
+  // saisi les siens.
+  let autoGroups = !prefill.groups;
+  const fillGroups = () => {
+    if (!form.elements.groups || !autoGroups || form.elements.kind.value !== 'user') return;
+    const id = form.elements.id.value.trim();
+    form.elements.groups.value = id ? observedGroups(ctx.tuples, `user:${id}`, group).join(', ') : '';
+  };
+  form.elements.groups?.addEventListener('input', () => { autoGroups = false; });
+  form.elements.id.addEventListener('change', fillGroups);
+  fillGroups();
   form.onsubmit = e => {
     e.preventDefault();
     const kind = form.elements.kind.value;

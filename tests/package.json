@@ -32,6 +32,7 @@
     "seed:examples": "node tools/seed-examples.mjs",
     "test:e2e": "sh e2e.sh",
     "test:graph-focus": "node test_graph_focus.mjs",
+    "test:k8s-v2": "node test_k8s_v2.mjs",
     "test:graph-fallback": "node test_graph_fallback.mjs",
     "test:sse-live": "node test_sse_live.mjs"
   },

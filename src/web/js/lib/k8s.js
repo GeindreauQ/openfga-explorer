@@ -1,7 +1,13 @@
 // lib/k8s.js — Traduction d'une requête Kubernetes en Check OpenFGA, à
 // l'identique du webhook openfga-k8s-authz (internal/authz/translate.go) :
-// même correspondance verbe/ressource → permission, mêmes tuples
-// contextuels (rattachement namespace → cluster, appartenance aux groupes).
+// même correspondance verbe/ressource → permission, même objet vérifié,
+// mêmes tuples contextuels (rattachements, appartenance aux groupes) et
+// mêmes alternatives par sélecteur de labels.
+//
+// Deux générations de modèle :
+//   v1  l'objet vérifié est namespace:<ns> ou cluster:<nom> ;
+//   v2  (types resource et object) l'objet le plus précis :
+//       object:<ns>/<groupe>/<ressource>/<nom>, sinon resource:<ns>/<groupe>/<ressource>.
 
 export const CAN_READ = 'can_read';
 export const CAN_READ_SECRETS = 'can_read_secrets';
@@ -14,8 +20,12 @@ const WRITE = new Set(['create', 'update', 'patch', 'delete', 'deletecollection'
 const RBAC_KINDS = new Set(['roles', 'rolebindings', 'clusterroles', 'clusterrolebindings']);
 const EXEC_SUBRESOURCES = new Set(['exec', 'attach', 'portforward', 'proxy', 'ephemeralcontainers']);
 const VALID_ID = /^[^\s:#]{1,200}$/;
-// OpenFGA accepte 100 tuples contextuels ; un est réservé au rattachement.
-const MAX_GROUPS = 99;
+// OpenFGA accepte 100 tuples contextuels ; trois sont réservés aux liens
+// object → resource → namespace → cluster.
+const MAX_GROUPS = 97;
+const MAX_SELECTOR_CHECKS = 8;
+// Portée des ressources cluster-wide dans resource: et object:.
+export const CLUSTER_SCOPE = '_cluster';
 
 export const VERBS = ['get', 'list', 'watch', 'create', 'update', 'patch', 'delete', 'deletecollection', 'bind', 'escalate', 'impersonate'];
 
@@ -25,6 +35,15 @@ export function isKubernetesModel(model) {
   const perms = [CAN_READ, CAN_READ_SECRETS, CAN_WRITE, CAN_EXEC, CAN_ADMIN];
   return ['namespace', 'cluster'].every(t => types.has(t) && perms.every(p => types.get(t).has(p))) &&
     types.get('namespace').has('cluster') && types.has('user');
+}
+
+/** Le modèle connaît-il l'objet le plus précis (resource, object) et les sélecteurs ? */
+export function modelFeatures(model) {
+  const names = new Set((model?.types || []).map(t => t.name));
+  return {
+    precise: names.has('resource') && names.has('object'),
+    selectors: names.has('object_selector'),
+  };
 }
 
 /**
@@ -70,11 +89,13 @@ export function relationFor(a) {
 
 /**
  * Traduit une requête en Check. Entrée : { user, groups[], verb, resource,
- * subresource, group (API), namespace, name, cluster }, utilisateur et
- * groupes sans préfixe. Sortie : { check: { user, relation, object,
- * contextual[] } } ou { reason } quand le webhook ne donne pas d'avis.
+ * subresource, group (API), namespace, name, cluster, selector }, utilisateur
+ * et groupes sans préfixe. features : modelFeatures(model).
+ * Sortie : { check, selectors } (selectors : alternatives pour un list ou un
+ * watch filtré par label, chacune accordée si tous ses Check le sont) ou
+ * { reason } quand le webhook ne donne pas d'avis.
  */
-export function translate(req) {
+export function translate(req, features = {}) {
   const name = (req.user || '').trim();
   if (!VALID_ID.test(name)) return { reason: 'nom d\'utilisateur inutilisable comme identifiant OpenFGA' };
   if (!req.resource) return { reason: 'requête hors ressource (ex. /healthz) : le webhook ne donne pas d\'avis' };
@@ -84,25 +105,85 @@ export function translate(req) {
   const user = `user:${name}`;
   const cluster = (req.cluster || '').trim() || 'default';
   const namespace = scope === 'cluster' ? '' : (req.namespace || '').trim();
-  const check = { user, relation, object: '', contextual: [] };
-  if (!namespace) {
-    check.object = `cluster:${cluster}`;
-  } else {
-    if (!VALID_ID.test(namespace)) return { reason: 'namespace inutilisable comme identifiant OpenFGA' };
-    check.object = `namespace:${namespace}`;
-    check.contextual.push({ user: `cluster:${cluster}`, relation: 'cluster', object: check.object });
-  }
+  if (namespace && !VALID_ID.test(namespace)) return { reason: 'namespace inutilisable comme identifiant OpenFGA' };
+
+  const groups = [];
   for (const g of req.groups || []) {
-    if (check.contextual.length > MAX_GROUPS) break;
+    if (groups.length === MAX_GROUPS) break;
     const id = groupID(g);
-    if (id) check.contextual.push({ user, relation: 'member', object: `group:${id}` });
+    if (id) groups.push({ user, relation: 'member', object: `group:${id}` });
   }
-  return { check };
+
+  const [object, links] = features.precise ? preciseTarget(req, namespace, cluster) : namespaceTarget(namespace, cluster);
+  const check = { user, relation, object, contextual: [...links, ...groups] };
+  const selectors = features.selectors && relation === CAN_READ && (req.verb === 'list' || req.verb === 'watch')
+    ? selectorChecks(user, groups, parseSelector(req.selector))
+    : [];
+  return { check, selectors };
 }
 
-/** "authentik Admins" → "authentik_Admins" (comme le webhook), ou '' si inutilisable. */
+function namespaceTarget(namespace, cluster) {
+  if (!namespace) return [`cluster:${cluster}`, []];
+  const ns = `namespace:${namespace}`;
+  return [ns, [{ user: `cluster:${cluster}`, relation: 'cluster', object: ns }]];
+}
+
+function preciseTarget(req, namespace, cluster) {
+  const clusterRef = `cluster:${cluster}`;
+  if (!req.group && req.resource === 'namespaces' && !req.subresource && namespace) {
+    const ns = `namespace:${namespace}`;
+    return [ns, [{ user: clusterRef, relation: 'cluster', object: ns }]];
+  }
+  const scope = namespace || CLUSTER_SCOPE;
+  const group = req.group || 'core';
+  const resource = `resource:${scope}/${group}/${req.resource}`;
+  const links = namespace
+    ? [{ user: `namespace:${namespace}`, relation: 'namespace', object: resource },
+       { user: clusterRef, relation: 'cluster', object: `namespace:${namespace}` }]
+    : [{ user: clusterRef, relation: 'cluster', object: resource }];
+  const name = (req.name || '').trim();
+  const id = `${scope}/${group}/${req.resource}/${name}`;
+  if (!name || !VALID_ID.test(id)) return [resource, links];
+  const object = `object:${id}`;
+  return [object, [{ user: resource, relation: 'resource', object }, ...links]];
+}
+
+/**
+ * "team=billing, tier in (web,api)" → [{ key, values }] (critères « in »
+ * seulement : ceux que le webhook sait accorder).
+ */
+export function parseSelector(text) {
+  const out = [];
+  const src = String(text || '');
+  const re = /([^\s,=!()]+)\s*(?:==?\s*([^\s,()]+)|\s+in\s*\(([^)]*)\))/gi;
+  for (const m of src.matchAll(re)) {
+    const values = m[2] !== undefined ? [m[2]] : m[3].split(',').map(v => v.trim()).filter(Boolean);
+    if (values.length) out.push({ key: m[1], values });
+  }
+  return out;
+}
+
+function selectorChecks(user, groups, requirements) {
+  const out = [];
+  let budget = MAX_SELECTOR_CHECKS;
+  for (const { key, values } of requirements) {
+    if (values.length > budget) continue;
+    const ids = values.map(v => `${key}=${v}`);
+    if (!ids.every(id => VALID_ID.test(id))) continue;
+    out.push(ids.map(id => ({ user, relation: CAN_READ, object: `object_selector:${id}`, contextual: groups })));
+    budget -= ids.length;
+  }
+  return out;
+}
+
+/**
+ * Identifiant d'un groupe, comme le webhook, ou '' si inutilisable :
+ * "authentik Admins" → "authentik_Admins" ; groupe natif
+ * "system:authenticated" → "system/authenticated".
+ */
 export function groupID(group) {
-  const id = String(group).trim().split(/\s+/).filter(Boolean).join('_');
+  const g = String(group).trim();
+  const id = g.startsWith('system:') ? g.replaceAll(':', '/') : g.split(/\s+/).filter(Boolean).join('_');
   return VALID_ID.test(id) ? id : '';
 }
 
@@ -115,9 +196,14 @@ export function resourceName(a) {
 export function kubectlCommand(req, prefix = 'oidc:') {
   const resource = req.group ? `${req.resource}.${req.group}` : req.resource;
   const target = req.name ? `${resource}/${req.name}` : resource;
-  const parts = ['kubectl auth can-i', req.verb, target];
-  if (req.subresource) parts.push(`--subresource=${req.subresource}`);
-  if (req.namespace) parts.push(`-n ${req.namespace}`);
+  // can-i ne transmet pas de sélecteur : on montre la vraie requête.
+  const selector = (req.verb === 'list' || req.verb === 'watch') && (req.selector || '').trim();
+  const parts = selector
+    ? ['kubectl get', target, `-l '${selector}'`, ...(req.verb === 'watch' ? ['--watch'] : [])]
+    : ['kubectl auth can-i', req.verb, target];
+  if (req.subresource && !selector) parts.push(`--subresource=${req.subresource}`);
+  // Sans namespace, une ressource cluster-wide : -A évite que can-i envoie le namespace courant.
+  parts.push(req.namespace ? `-n ${req.namespace}` : '-A');
   parts.push(`--as=${prefix}${req.user}`);
   for (const g of req.groups || []) {
     const v = `${prefix}${String(g).trim()}`;

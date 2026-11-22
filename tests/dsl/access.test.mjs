@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { parseDSL } from '../../src/web/js/models/dsl.js';
 import {
   accessRelations, assignableRelations, linkRelations, impliedRelations, grantingRelations,
-  subjectFilters, explainAccess, groupTuples, groupTypeFor, knownObjects, objectTypes,
+  subjectFilters, explainAccess, groupTuples, groupTypeFor, knownObjects, objectTypes, observedGroups,
 } from '../../src/web/js/lib/access.js';
 
 const model = parseDSL(fs.readFileSync(new URL('./fixtures/kubernetes.fga', import.meta.url), 'utf8'));
@@ -21,10 +21,16 @@ const tuples = [
 
 describe('model reading', () => {
   it('separates link relations from access relations', () => {
-    expect([...linkRelations(model, 'namespace')].sort()).toEqual(['cluster', 'project']);
+    expect([...linkRelations(model, 'namespace')].sort()).toEqual(['cluster', 'project', 'selector']);
     expect(accessRelations(model, 'namespace')).not.toContain('project');
     expect(assignableRelations(model, 'namespace')).toEqual(['admin', 'editor', 'viewer']);
-    expect(objectTypes(model)).toEqual(['group', 'cluster', 'project', 'namespace']);
+    expect(objectTypes(model)).toEqual([
+      'group', 'cluster', 'project', 'namespace_selector', 'namespace', 'resource', 'object', 'object_selector',
+    ]);
+    // auth_way : rattachement (attribut), pas un droit.
+    expect(accessRelations(model, 'user')).toEqual([]);
+    expect([...linkRelations(model, 'group')]).toEqual(['auth_way']);
+    expect(accessRelations(model, 'group')).toEqual(['member', 'seen_member']);
   });
 
   it('follows computed relations', () => {
@@ -42,6 +48,17 @@ describe('model reading', () => {
       { user: 'user:alice', relation: 'member', object: 'group:authentik_Admins' },
     ]);
     expect(knownObjects(tuples, 'namespace')).toEqual(['namespace:billing']);
+  });
+
+  it('reads the groups observed by the webhook', () => {
+    const seen = [
+      { user: 'user:alice', relation: 'seen_member', object: 'group:system/authenticated' },
+      { user: 'user:alice', relation: 'seen_member', object: 'group:k8s_ro' },
+      { user: 'user:alice', relation: 'member', object: 'group:ignored' },
+      { user: 'user:bob', relation: 'seen_member', object: 'group:ops' },
+    ];
+    expect(observedGroups(seen, 'user:alice', groupTypeFor(model))).toEqual(['k8s_ro', 'system/authenticated']);
+    expect(observedGroups(seen, 'user:carol', groupTypeFor(model))).toEqual([]);
   });
 });
 

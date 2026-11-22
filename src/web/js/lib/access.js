@@ -29,6 +29,7 @@ function walkUnion(expr, visit) {
 export function linkRelations(model, type) {
   const out = new Set();
   for (const r of typeDef(model, type)?.relations || []) {
+    if (isAttribute(model, r)) out.add(r.name);
     (function walk(e) {
       if (!e) return;
       if (e.kind === 'tupleToUserset') out.add(e.tupleset);
@@ -37,6 +38,34 @@ export function linkRelations(model, type) {
       if (e.subtract) walk(e.subtract);
     })(r.expression);
   }
+  return out;
+}
+
+/**
+ * Attribut : relation purement directe vers des types qui ne sont jamais
+ * sujets d'un droit (user:alice auth_way auth_way:oidc). C'est un
+ * rattachement, pas un droit, même si aucun « from » ne l'utilise.
+ */
+function isAttribute(model, r) {
+  if (r.expression?.kind !== 'this') return false;
+  const direct = r.directTypes || [];
+  const subjects = subjectTypes(model);
+  return direct.length > 0 && direct.every(d => !d.relation && !d.wildcard && !subjects.has(d.type));
+}
+
+/** Types sujets : ceux d'un userset (group#member) et les membres directs du type groupe (user). */
+function subjectTypes(model) {
+  const out = new Set();
+  for (const t of model?.types || []) {
+    for (const r of t.relations || []) {
+      for (const d of r.directTypes || []) {
+        if (d.relation || d.wildcard) out.add(d.type);
+      }
+    }
+  }
+  // Le sujet des groupes (user) : membre direct d'un type groupe.
+  const group = groupTypeFor(model);
+  if (group) for (const d of relationDef(model, group.type, group.relation)?.directTypes || []) if (!d.relation) out.add(d.type);
   return out;
 }
 
@@ -211,6 +240,19 @@ export function groupTypeFor(model) {
     }
   }
   return null;
+}
+
+/**
+ * Groupes observés d'un utilisateur : tuples `user seen_member group:…`
+ * écrits par le webhook Kubernetes (inventaire, sans effet sur les droits).
+ */
+export function observedGroups(tuples, user, groupType) {
+  if (!groupType || !user) return [];
+  const prefix = `${groupType.type}:`;
+  return tuples
+    .filter(t => t.user === user && t.relation === 'seen_member' && t.object.startsWith(prefix))
+    .map(t => t.object.slice(prefix.length))
+    .sort();
 }
 
 /** Objets connus d'un type, tirés des tuples (objet ou sujet). */
